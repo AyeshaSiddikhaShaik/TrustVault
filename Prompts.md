@@ -1,0 +1,50 @@
+# Prompts & AI Engineering Log — TrustVault
+
+This log documents how GitHub Copilot was used during the development of **TrustVault** (Node.js, Express, PostgreSQL on Neon), focusing on the real security gaps, edge cases, and verification blind spots caught during code review, the exact fixes implemented, and the engineering lessons learned across security hard gates (`G1`–`G5`).
+
+---
+
+## Issue 1: `bcrypt` 72-Byte Input Truncation & Account Enumeration Timing Leaks
+
+* **Affected features:** User registration (`POST /api/auth/signup`), login (`POST /api/auth/login`), and session lifecycle management.
+* **What the AI got wrong:**
+  1. Initial authentication validation allowed passwords up to 128 characters, yet passed raw passwords directly into `bcrypt.hash` and `bcrypt.compare`—unaware that `bcrypt` silently truncates inputs beyond 72 bytes.
+  2. When a login request arrived for an email address not found in `users`, early auth logic skipped `bcrypt.compare` completely, creating a measurable latency difference between registered and unregistered accounts.
+  3. Failed login attempts initially returned a `401` response without recording the attempted email and request metadata in `audit_logs`.
+* **Why this was a problem:** Two distinct passphrases sharing the same first 72 bytes would collide under raw `bcrypt`, attackers could enumerate valid user emails via response-time analysis, and unlogged failed logins leave brute-force probes invisible in the audit trail.
+* **What I changed:**
+  * Added deterministic SHA-256 pre-hashing (`crypto.createHash('sha256')`) before `bcrypt` (cost factor 12) in `server/routes/auth.js` so full passphrase entropy up to 128 characters is preserved without hitting `bcrypt`'s 72-byte ceiling.
+  * Added a precomputed dummy `bcrypt` hash comparison whenever `SELECT ... FROM users` returns zero rows, equalizing response timing and returning a uniform `401 Invalid email or password` response.
+  * Wired `logAudit()` on every failed login (`LOGIN_FAILED`) with the normalized target email, client IP, and `User-Agent`, and enforced `req.session.regenerate()` on signup and login before binding `{ userId, email, role }`.
+* **Engineering lesson:** Security-critical authentication flows must be reviewed for cryptographic boundary limits (such as `bcrypt`'s 72-byte ceiling) and side-channel timing leaks, not just happy-path behavior.
+
+---
+
+## Issue 2: Malformed Document IDs Triggering SQL Cast Errors & Missing Denial Logs
+
+* **Affected features:** Central authorization guard (`server/services/accessControl.js`) and protected document endpoints (`view`, `download`, `share`, `revoke`, `delete`).
+* **What the AI got wrong:**
+  1. Passing an arbitrary non-UUID string (such as `/api/documents/not-a-uuid/view`) directly into a parameterized PostgreSQL `WHERE id = $1::uuid` query caused PostgreSQL to throw a `22P02` invalid input syntax error instead of failing cleanly at the application boundary.
+  2. Early endpoint sketches checked permissions inline per route and returned `403` without consistently writing `ACCESS_DENIED` events to `audit_logs`.
+* **Why this was a problem:** Uncaught SQL type-cast errors surface as `500 Internal Server Error` responses that leak database driver details, while unlogged `403` rejections hide unauthorized access attempts from the audit trail (`G5`).
+* **What I changed:**
+  * Added strict RFC-4122 UUID format validation (`UUID_REGEX`) at the entry of `authorizeDocumentAccess()` in `server/services/accessControl.js` so malformed IDs fail fast with a clean `404 Document not found` before executing any SQL query.
+  * Routed every document operation (`view`, `download`, `share`, `revoke`, `delete`) through `authorizeDocumentAccess()` as the single server-side source of truth for `G1`–`G4`.
+  * Standardized rejection handling so every `403` / `404` authorization denial writes an `ACCESS_DENIED` entry via `logAudit()` with `actor_user_id`, `document_id`, denial reason, IP address, and `User-Agent`.
+* **Engineering lesson:** Authorization invariants (`G1`–`G4`) belong in one strictly validated server-side policy boundary that sanitizes identifiers before querying the database and records every denial (`G5`).
+
+---
+
+## Issue 3: In-Memory Mocked Verification vs. Live PostgreSQL Append-Only Trigger Enforcement
+
+* **Affected features:** Database schema (`server/db/schema.sql`), migration runner (`server/db/migrate.js`), and tamper-evident audit logging (`G5`).
+* **What the AI got wrong:**
+  1. During initial verification of the audit and auth modules, the AI generated in-memory `Map` and array stubs for `pool.query` and `pool.connect` because no local `psql` binary was installed.
+  2. Mocked query handlers passed `INSERT INTO audit_logs` assertions without ever executing PostgreSQL triggers, foreign-key references, `CHECK` constraints, or real transactional rollbacks (`BEGIN` / `COMMIT` / `ROLLBACK`).
+  3. Initial connection pool configuration assumed a local unencrypted socket without accounting for cloud PostgreSQL SSL requirements.
+* **Why this was a problem:** A passing mocked test verifies JavaScript branching, not database-enforced invariants. Without testing against a real PostgreSQL instance, there is no proof that `UPDATE` or `DELETE` on `audit_logs` is actually blocked by `prevent_audit_log_modification()` or that `connect-pg-simple` session persistence works under real SQL types.
+* **What I changed:**
+  * Provisioned a live cloud PostgreSQL database on Neon and configured `server/db/pool.js` and `.env` (excluded from Git via `.gitignore`) to connect securely over SSL.
+  * Executed `npm run migrate` (`server/db/migrate.js`) inside an atomic transaction to deploy `users`, `documents`, `document_shares`, `audit_logs`, `session`, and the `BEFORE UPDATE OR DELETE ON audit_logs` trigger on live PostgreSQL.
+  * Separated fast unit/route checks from live PostgreSQL integration tests so database-level immutability (`G5`) and transactional revocation (`G2`) are verified directly against the real SQL engine.
+* **Engineering lesson:** Mocked tests validate application logic, but database-enforced security guarantees like append-only triggers and transaction isolation must always be verified against a real PostgreSQL engine.
