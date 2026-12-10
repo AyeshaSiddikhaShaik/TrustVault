@@ -43,6 +43,23 @@ function isValidPassword(value) {
   return length >= 8 && length <= 128;
 }
 
+function normalizeName(value) {
+  if (value === undefined || value === null || value === '') {
+    return null;
+  }
+  if (typeof value !== 'string') {
+    return false;
+  }
+
+  const name = value.trim().replace(/\s+/g, ' ');
+  const length = Array.from(name).length;
+  if (length < 1 || length > 100) {
+    return false;
+  }
+
+  return name;
+}
+
 function bcryptInput(password) {
   // Hash first to prevent bcrypt's 72-byte input limit from truncating passwords.
   return createHash('sha256')
@@ -92,6 +109,7 @@ async function establishSession(req, user) {
   await regenerateSession(req);
   req.session.userId = user.id;
   req.session.email = user.email;
+  req.session.name = user.name || null;
   req.session.role = user.role;
   await saveSession(req);
 }
@@ -106,12 +124,16 @@ function requestAuditDetails(req) {
 router.post('/signup', asyncHandler(async (req, res) => {
   const email = normalizeEmail(req.body && req.body.email);
   const password = req.body && req.body.password;
+  const name = normalizeName(req.body && req.body.name);
 
   if (!email) {
     return res.status(400).json({ error: 'A valid email address is required' });
   }
   if (!isValidPassword(password)) {
     return res.status(400).json({ error: 'Password must be between 8 and 128 characters' });
+  }
+  if (name === false) {
+    return res.status(400).json({ error: 'Name must be between 1 and 100 characters' });
   }
 
   const passwordHash = await bcrypt.hash(bcryptInput(password), BCRYPT_COST);
@@ -121,10 +143,10 @@ router.post('/signup', asyncHandler(async (req, res) => {
   try {
     await client.query('BEGIN');
     const result = await client.query(
-      `INSERT INTO users (id, email, password_hash)
-       VALUES ($1, $2, $3)
-       RETURNING id, email, role`,
-      [randomUUID(), email, passwordHash]
+      `INSERT INTO users (id, name, email, password_hash)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, name, email, role`,
+      [randomUUID(), name, email, passwordHash]
     );
     user = result.rows[0];
 
@@ -152,7 +174,7 @@ router.post('/signup', asyncHandler(async (req, res) => {
 
   await establishSession(req, user);
   return res.status(201).json({
-    user: { id: user.id, email: user.email, role: user.role }
+    user: { id: user.id, name: user.name, email: user.email, role: user.role }
   });
 }));
 
@@ -165,7 +187,7 @@ router.post('/login', asyncHandler(async (req, res) => {
   }
 
   const result = await pool.query(
-    'SELECT id, email, role, password_hash FROM users WHERE email = $1',
+    'SELECT id, name, email, role, password_hash FROM users WHERE email = $1',
     [email]
   );
   const user = result.rows[0];
@@ -198,7 +220,7 @@ router.post('/login', asyncHandler(async (req, res) => {
   await establishSession(req, user);
 
   return res.status(200).json({
-    user: { id: user.id, email: user.email, role: user.role }
+    user: { id: user.id, name: user.name, email: user.email, role: user.role }
   });
 }));
 

@@ -3,12 +3,19 @@ const pool = require('./db/pool');
 const connectPgSimple = require('connect-pg-simple');
 const cors = require('cors');
 const express = require('express');
+const fs = require('node:fs');
+const path = require('node:path');
 const session = require('express-session');
 const helmet = require('helmet');
 const multer = require('multer');
 
 const app = express();
 const sessionSecret = process.env.SESSION_SECRET;
+const clientDist = path.resolve(__dirname, '..', 'client', 'dist');
+
+if (process.env.NODE_ENV === 'production') {
+  app.set('trust proxy', 1);
+}
 
 if (!sessionSecret) {
   throw new Error('SESSION_SECRET must be configured');
@@ -20,7 +27,15 @@ const sessionStore = new PgSessionStore({
   tableName: 'session'
 });
 
-app.use(helmet());
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      'style-src': ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      'font-src': ["'self'", 'https://fonts.gstatic.com'],
+      'frame-src': ["'self'", 'blob:']
+    }
+  }
+}));
 app.use(cors({
   origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
   credentials: true
@@ -45,6 +60,20 @@ app.get('/api/health', (req, res) => {
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/documents', require('./routes/documents'));
 app.use('/api/audit', require('./routes/audit'));
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'Not found' });
+});
+
+if (fs.existsSync(path.join(clientDist, 'index.html'))) {
+  app.use(express.static(clientDist, { index: false }));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api')) {
+      next();
+      return;
+    }
+    res.sendFile(path.join(clientDist, 'index.html'));
+  });
+}
 
 app.use((error, req, res, next) => {
   if (res.headersSent) {

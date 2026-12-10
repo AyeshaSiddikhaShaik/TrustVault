@@ -244,7 +244,12 @@ router.post('/', requireAuth, upload.single('file'), asyncHandler(async (req, re
     });
 
     committed = true;
-    return res.status(201).json({ document });
+    return res.status(201).json({
+      document: {
+        ...document,
+        contentSha256
+      }
+    });
   } catch (error) {
     if (!committed) {
       await removeUploadedFile(file.filename);

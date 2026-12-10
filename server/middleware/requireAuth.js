@@ -5,6 +5,7 @@ function requireAuth(req, res, next) {
 
   req.user = {
     id: req.session.userId,
+    name: req.session.name || null,
     email: req.session.email,
     role: req.session.role
   };
