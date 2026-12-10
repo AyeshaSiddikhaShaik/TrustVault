@@ -48,3 +48,34 @@ This log documents how GitHub Copilot was used during the development of **Trust
   * Executed `npm run migrate` (`server/db/migrate.js`) inside an atomic transaction to deploy `users`, `documents`, `document_shares`, `audit_logs`, `session`, and the `BEFORE UPDATE OR DELETE ON audit_logs` trigger on live PostgreSQL.
   * Separated fast unit/route checks from live PostgreSQL integration tests so database-level immutability (`G5`) and transactional revocation (`G2`) are verified directly against the real SQL engine.
 * **Engineering lesson:** Mocked tests validate application logic, but database-enforced security guarantees like append-only triggers and transaction isolation must always be verified against a real PostgreSQL engine.
+---
+
+## Issue 4: Response-Shape Mismatch, Auth-Before-Validation Ordering & `pg` SSL Warning During Live Verification
+
+* **Affected features:** Audit log query endpoint (`GET /api/audit`), document mutation routes (`POST /api/documents/:id/revoke`), live integration tests (`server/tests/security-gates.test.js`), and PostgreSQL SSL connection configuration (`server/db/pool.js`).
+* **What the AI got wrong:**
+  1. When writing `GET /api/audit`, the AI chose `{ auditLogs: result.rows }` as the JSON wrapper, whereas a first-pass verification assertion checked `logs` / `entries` / root array without inspecting `audit.js` first.
+  2. While writing the integration test, I initially expected a non-owner calling `/revoke` with a non-UUID string to return `400`, overlooking that `authorize(req, res, 'manage')` runs before payload validation—returning `403` to non-owners as required by `G4`.
+  3. Connecting to Neon PostgreSQL with `pg` on a modern Node runtime surfaced a `pg-connection-string` warning regarding `sslmode=require` alias behavior vs. explicit `sslmode=verify-full`.
+* **Why this was a problem:** Mismatched response keys break API consumers or tests, and silent SSL mode warnings indicate upcoming driver behavior changes in `pg` / `pg-connection-string` that affect production TLS verification.
+* **What I changed:**
+  * Verified `{ auditLogs }` as the response contract in `server/routes/audit.js`, updated the integration test to check `403` for non-owner revoke and `400` for owner malformed `targetUserId`, and added `npm --prefix server run test:security` (`server/tests/security-gates.test.js`).
+  * Audited the `pg` SSL mode warning against Neon's TLS setup so production connection strings (`sslmode=verify-full` where supported) and session cookies are verified before deployment.
+* **Engineering lesson:** Always verify exact API response contracts against source code, respect authorization-before-validation ordering in security tests, and test against real cloud PostgreSQL—not just mocks.
+
+
+---
+
+## Issue 5: CSP Blob/Font Blocking, Disabled Upload Feedback & Signup Schema Alignment
+
+- **Affected features:** Express Content-Security-Policy (`server/app.js`), document preview & upload workflow (`client/src/App.jsx`), and user registration schema (`server/db/schema.sql`, `server/routes/auth.js`, `server/middleware/requireAuth.js`).
+- **What the AI got wrong:**
+  1. Initial Helmet CSP directives in `server/app.js` omitted `blob:` sources for `frame-src` / `img-src` / `object-src` and external stylesheet/font allowances needed by the React SPA, which would block sandboxed `URL.createObjectURL()` document previews in the browser.
+  2. In the first frontend pass, the **Secure document** upload button stayed silently disabled (`cursor: not-allowed`) whenever a user selected a file without first typing a document title, giving no inline hint explaining why submission was blocked, while empty placeholder boxes appeared before any upload existed.
+  3. The initial signup UI only captured `email` and `password`, and when adding a **Full Name** field for new accounts, the database `users` table lacked a `name` column—requiring an idempotent `ALTER TABLE users ADD COLUMN IF NOT EXISTS name` migration so existing signup requests without a name remain backward-compatible.
+- **Why this was a problem:** Restrictive CSP rules break in-browser document viewing (`G3`), silent disabled controls confuse users during upload, and unmigrated schema changes break live database tests (`G1`–`G5`).
+- **What I changed:**
+  - Updated `server/app.js` CSP directives (`blob:` preview support and single-origin `client/dist` static serving) and kept `server/index.js` graceful shutdown intact.
+  - Added an idempotent nullable `name` column to `users` in `server/db/schema.sql`, propagated `name` safely through `POST /api/auth/signup` and `requireAuth.js` (`GET /api/auth/me`) without breaking omitted-name callers, and re-ran `npm --prefix server run migrate` and `npm --prefix server run test:security`.
+  - Refined `client/src/` with explicit ownership/permission badges (`OWNER`, `PRIVATE`, `SHARED`, `VIEW`, `DOWNLOAD`), inline upload readiness hints, confirmation prompts before revoking or deleting, plain-English audit summaries, and real post-upload `contentSha256` feedback.
+- **Engineering lesson:** Frontend and server hardening must be verified together—CSP rules, database migrations, and clear user-facing validation all directly affect security usability and test reliability.
