@@ -95,23 +95,40 @@ TrustVault/
 ├── THREATS.md                   # Threat model, mitigations & test verification proofs
 └── README.md                    # Project documentation
 
+
+
 ⚙️ Local Setup & Execution
 1. Environment Configuration
 Create server/.env (or root .env as configured for your environment) with your PostgreSQL connection string and session secret:
+
 PORT=4000
 NODE_ENV=development
 DATABASE_URL=postgresql://<user>:<password>@<host>/<dbname>?sslmode=require
 SESSION_SECRET=<your-strong-secret>
 CLIENT_ORIGIN=http://localhost:5173
 
+
 2. Install Dependencies & Apply Schema
-Bash
 npm --prefix server install
 npm --prefix client install
 npm --prefix server run migrate
+
 3. Build Frontend & Run Server
-Bash
 npm --prefix client run build
 node server/index.js
-Open http://localhost:4000 in your browser.
-ments, document_shares, audit_logs + Trigger
+
+🧪 Running Security Verification (G1 – G5)
+Run the live PostgreSQL integration test suite to verify authorization enforcement, permission boundaries, immediate revocation, owner-only controls, and append-only audit log immutability:
+npm --prefix server run test:security
+
+📌 Key Endpoints & Security Touchpoints
+Auth & Sessions: POST /api/auth/signup, POST /api/auth/login, POST /api/auth/logout, GET /api/auth/me (session regeneration, pre-hashed bcrypt verification, and LOGIN_FAILED auditing).
+
+Documents & Sharing: POST /api/documents, GET /api/documents, GET /api/documents/:id/view, GET /api/documents/:id/download, POST /api/documents/:id/share, POST /api/documents/:id/revoke, DELETE /api/documents/:id.
+
+Audit Logs: GET /api/audit (owner-scoped and admin visibility backed by immutable audit_logs storage).
+
+📚 Additional Engineering Docs
+THREATS.md — Threat scenarios, attack surfaces, server-side defenses, and test verification proofs.
+
+PROMPTS.md — Honest log of AI-assisted development flaws identified, fixed, and verified.
