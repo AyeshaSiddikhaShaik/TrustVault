@@ -79,3 +79,17 @@ This log documents how GitHub Copilot was used during the development of **Trust
   - Added an idempotent nullable `name` column to `users` in `server/db/schema.sql`, propagated `name` safely through `POST /api/auth/signup` and `requireAuth.js` (`GET /api/auth/me`) without breaking omitted-name callers, and re-ran `npm --prefix server run migrate` and `npm --prefix server run test:security`.
   - Refined `client/src/` with explicit ownership/permission badges (`OWNER`, `PRIVATE`, `SHARED`, `VIEW`, `DOWNLOAD`), inline upload readiness hints, confirmation prompts before revoking or deleting, plain-English audit summaries, and real post-upload `contentSha256` feedback.
 - **Engineering lesson:** Frontend and server hardening must be verified together—CSP rules, database migrations, and clear user-facing validation all directly affect security usability and test reliability.
+
+---
+
+## Issue 6: Markdown Fence Formatting in `THREATS.md` & Live Two-User Walkthrough Prep
+
+- **Affected features:** Threat model documentation (`THREATS.md`) and end-to-end browser/API verification workflow (`server/tests/security-gates.test.js` + `http://localhost:4000`).
+- **What the AI got wrong:**
+  1. In the initial `THREATS.md` verification snippet, the command fence used single quotes (`'''bash`) instead of triple backticks (` ```bash `), breaking Markdown code block rendering.
+  2. Relying solely on automated security scripts without walking through a live two-user browser session (`owner` vs. `recipient` across `view`, `download`, `revoke`, `delete`, and `audit`) can miss subtle UI state or session-refresh edge cases.
+- **Why this was a problem:** Broken Markdown formatting makes evaluator documentation harder to scan, and unverified browser flows risk overlooking real-world session or UI edge cases before submission.
+- **What I changed:**
+  - Fixed the `THREATS.md` code fence to standard triple-backtick `bash` formatting and aligned `README.md` with current repository structure and setup steps.
+  - Verified the live server/database environment (`node server/index.js` + `npm --prefix server run test:security`) ahead of full two-browser end-to-end walkthroughs.
+- **Engineering lesson:** Documentation accuracy, clean formatting, and live multi-user browser checks should be treated as first-class verification steps alongside automated security tests.
