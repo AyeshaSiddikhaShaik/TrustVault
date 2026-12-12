@@ -60,8 +60,12 @@ Client-side UI states (such as hiding or disabling a Download button for `view`-
 
 ---
 
-## How to Run the Security Verification Suite
-From the repository root:
 
-```bash
-npm --prefix server run test:security
+### 7. Stale Client UI Before Refresh & Embedded Browser PDF Preview Restrictions
+- **Threat:**
+  - A recipient window left open before a share is revoked may still display previously loaded list items until refreshed or re-fetched, or a user may mistake a stale UI list for active access.
+  - Embedded browser document viewers (such as PDF rendering inside restricted/sandboxed frames in Microsoft Edge) can block visual display even when `/api/documents/:id/view` authorizes and returns `200`.
+- **Defense:**
+  - Server endpoints (`view`, `download`, `share`, `revoke`, `delete`) re-evaluate session auth and active database permissions on every request with `Cache-Control: no-store`, rejecting revoked or `view`-only download requests with `403` regardless of stale client UI state.
+  - Any future client-side document preview enhancements (`pdfjs-dist` canvas rendering, document format handling, or refresh/polling) must continue fetching through authenticated `/api/documents/:id/view` without exposing download controls to `view`-only recipients.
+- **Proof / Test:** Confirmed via live browser testing (`200` on `/api/documents/:id/view`, working `.txt` modal preview vs. Edge blocked-frame notice on PDF, and post-refresh revocation enforcement) alongside `npm --prefix server run test:security`.
