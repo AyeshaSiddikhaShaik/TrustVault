@@ -132,3 +132,12 @@ Audit Logs: GET /api/audit (owner-scoped and admin visibility backed by immutabl
 THREATS.md — Threat scenarios, attack surfaces, server-side defenses, and test verification proofs.
 
 PROMPTS.md — Honest log of AI-assisted development flaws identified, fixed, and verified.
+
+## Live Two-Browser Verification (`G1`–`G5`)
+
+In addition to automated checks via `npm --prefix server run test:security`, verify end-to-end session and permission behavior across two separate browser windows (`http://localhost:4000`):
+
+1. **Private-by-Default Upload (`G1`):** Sign in as **User A (Owner)** in Window 1 and upload a document. Confirm it appears under *Owned documents* for User A and is not visible under *Shared with me* for **User B (Recipient)** in Window 2.
+2. **View-Only Share & Download Boundary (`G3`):** Share the document from User A with User B using `view` permission. Refresh/re-fetch Window 2 to confirm the file appears under *Shared with me*, opens in **View** (e.g., plain-text `.txt` preview with `200` on `/api/documents/:id/view`), and does not permit downloading for a `view`-only user.
+3. **Revocation Enforcement (`G2`):** Revoke User B's access in Window 1, then refresh/re-fetch Window 2 and confirm access is removed (`403` on subsequent `/view` or `/download` requests).
+4. **Owner Controls & Audit Trail (`G4`, `G5`):** Confirm non-owners cannot manage or delete another user's document, and check **Audit Trail** to verify recorded events and append-only immutability.
