@@ -93,3 +93,19 @@ This log documents how GitHub Copilot was used during the development of **Trust
   - Fixed the `THREATS.md` code fence to standard triple-backtick `bash` formatting and aligned `README.md` with current repository structure and setup steps.
   - Verified the live server/database environment (`node server/index.js` + `npm --prefix server run test:security`) ahead of full two-browser end-to-end walkthroughs.
 - **Engineering lesson:** Documentation accuracy, clean formatting, and live multi-user browser checks should be treated as first-class verification steps alongside automated security tests.
+
+
+---
+
+## Issue 7: Cross-Window UI Sync Timing, Edge Embedded PDF Frame Blocking & Copilot Credit Limit
+
+- **Affected features:** Two-browser sharing/revocation flow (`Shared with me` / `My documents` view state), inline document preview modal (`View`), and AI-assisted frontend iteration (`client/src/`).
+- **What the AI got wrong:**
+  1. Earlier frontend instructions treated multi-user UI updates as immediate across windows without highlighting that a recipient browser window currently sitting on a loaded page does not automatically push or re-fetch newly shared or revoked items until refreshed or re-queried.
+  2. When testing inline preview in Microsoft Edge, plain-text (`.txt`) files rendered cleanly in the modal with `200` responses in the Network tab, whereas PDF preview inside the modal hit Edge's embedded/sandboxed frame block (`"This page has been blocked by Microsoft Edge"`) despite `/api/documents/:id/view` returning `200`.
+  3. An attempted Copilot agent pass on frontend preview/refresh scoping hit the monthly Copilot credit limit mid-run before completing or verifying all proposed `client/` changes.
+- **Why this was a problem:** Assuming live cross-tab updates without a refresh/re-fetch causes confusion during two-window testing, embedded PDF frame blocking hides PDF content in Edge even when backend authorization succeeds, and hitting an AI credit cap mid-edit risks leaving partial or unverified changes if committed blindly.
+- **What I changed:**
+  - Verified live two-window behavior (`view`-only restricting download, revocation removing access after refresh, and `200` responses on `/view` with `.txt` rendering cleanly while isolating Edge PDF frame blocking to client preview rendering).
+  - Checked repository state via `git status` and kept commits scoped to verified documentation rather than pushing unverified edits after the Copilot credit limit stop.
+- **Engineering lesson:** Separate verified backend behavior (`200`/`403` responses and `G1`–`G5` tests) from browser rendering quirks and UI refresh timing, and never commit unverified edits when an assistant stops mid-task.
