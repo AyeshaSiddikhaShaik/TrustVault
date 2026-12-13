@@ -1,6 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const pool = require('./pool');
+const { AUDIT_CHAIN_LOCK_KEY, backfillAuditChain } = require('../services/auditLogger');
 
 async function migrate() {
   let client;
@@ -11,7 +12,9 @@ async function migrate() {
 
     await client.query('BEGIN');
     try {
+      await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [AUDIT_CHAIN_LOCK_KEY]);
       await client.query(schema);
+      await backfillAuditChain(client);
       await client.query('COMMIT');
     } catch (error) {
       try {

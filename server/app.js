@@ -86,7 +86,7 @@ app.use((error, req, res, next) => {
 
   if (error instanceof multer.MulterError) {
     const message = error.code === 'LIMIT_FILE_SIZE'
-      ? 'File exceeds the 10 MB limit'
+      ? 'File exceeds the 10 MiB limit (10,485,760 bytes)'
       : 'Invalid file upload';
     return res.status(400).json({ error: message });
   }

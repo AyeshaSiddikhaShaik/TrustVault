@@ -48,6 +48,7 @@ async function authorizeDocumentAccess({
       WHERE document_id = $1
         AND grantee_user_id = $2
         AND revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > NOW())
       ORDER BY created_at DESC
       LIMIT 1`,
     [documentId, userId]

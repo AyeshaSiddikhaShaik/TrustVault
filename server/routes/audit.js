@@ -1,8 +1,21 @@
 const express = require('express');
 const pool = require('../db/pool');
 const { requireAuth } = require('../middleware/requireAuth');
+const { verifyAuditChain } = require('../services/auditLogger');
 
 const router = express.Router();
+
+router.get('/verify', requireAuth, async (req, res, next) => {
+  try {
+    const verification = await verifyAuditChain();
+    return res.status(200).json({
+      ...verification,
+      checkedAt: new Date().toISOString()
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
 
 router.get('/', requireAuth, async (req, res, next) => {
   try {
