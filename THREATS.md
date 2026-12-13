@@ -58,8 +58,6 @@ Client-side UI states (such as hiding or disabling a Download button for `view`-
   - Upload handling enforces a `10 MB` size ceiling, MIME/extension allowlisting, and computes a SHA-256 content hash (`contentSha256`).
 - **Proof / Test:** Covered in `server/tests/security-gates.test.js` and documented with root-cause fixes in `PROMPTS.md`.
 
----
-
 
 ### 7. Stale Client UI Before Refresh & Embedded Browser PDF Preview Restrictions
 - **Threat:**
@@ -69,3 +67,31 @@ Client-side UI states (such as hiding or disabling a Download button for `view`-
   - Server endpoints (`view`, `download`, `share`, `revoke`, `delete`) re-evaluate session auth and active database permissions on every request with `Cache-Control: no-store`, rejecting revoked or `view`-only download requests with `403` regardless of stale client UI state.
   - Any future client-side document preview enhancements (`pdfjs-dist` canvas rendering, document format handling, or refresh/polling) must continue fetching through authenticated `/api/documents/:id/view` without exposing download controls to `view`-only recipients.
 - **Proof / Test:** Confirmed via live browser testing (`200` on `/api/documents/:id/view`, working `.txt` modal preview vs. Edge blocked-frame notice on PDF, and post-refresh revocation enforcement) alongside `npm --prefix server run test:security`.
+
+---
+
+### 8. Grant Expiration Bypass or Inconsistent Expiry Enforcement
+- **Threat:** A recipient with a time-limited share grant continues viewing or downloading a document after its expiration time if expiry is only checked in the frontend or skipped during permission updates.
+- **Defense:**
+  - Grant expiration is evaluated on the server during authorization checks (`accessControl.js`) and document listing/access routes (`documents.js`), rejecting expired grants immediately (`403`) across `/view` and `/download`.
+  - Upgrading a `view`-only grant to `download` preserves existing grant expiry rules rather than bypassing expiration.
+- **Proof / Test:** Covered in `server/tests/security-gates.test.js` (`npm --prefix server run test:security`) alongside live share/expiry verification.
+
+
+### 9. Silent Audit Chain Tampering Beyond Append-Only Triggers
+- **Threat:** An attacker with elevated database access or a compromised path attempts to alter historical audit context or leave unverified gaps in audit records.
+- **Defense:**
+  - Existing database-level `BEFORE UPDATE OR DELETE` protection blocks direct row edits/deletes on `audit_logs`, and an append-only SHA-256 hash chain links audit entries with a server-side verification check exposed to authenticated audit inspection.
+  - Browser "Mark read" actions on owner security notifications only update local alert dismissal state and never modify or delete `audit_logs` entries.
+- **Proof / Test:** Verified via migration/backfill, audit verification endpoint/UI checks, and `npm --prefix server run test:security`.
+
+
+
+### 10. File Integrity Mismatch, Unattributed Preview Captures & Unsupported/Malicious Upload Formats
+- **Threat:**
+  - A file's contents differ from its recorded upload hash, or a shared preview is captured and redistributed without attribution.
+  - Attackers or users upload disallowed file types, spoofed MIME types, or oversized files.
+- **Defense:**
+  - Previews display a subtle attribution watermark (`CONFIDENTIAL — <recipient/viewer email>`) as a visual deterrent (explicitly documented as non-DRM and not screenshot-proof) and support SHA-256 fingerprint comparison against the upload record.
+  - Upload endpoints enforce size limits (`10 MB` / `10 MiB`) and extension/MIME/signature validation across supported formats (`PDF`, `DOCX`, `XLSX`, images, text) while keeping `G1`–`G5` authorization intact.
+- **Proof / Test:** Verified via client build (`npm --prefix client run build`), upload validation tests, and `npm --prefix server run test:security`.

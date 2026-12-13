@@ -109,3 +109,33 @@ This log documents how GitHub Copilot was used during the development of **Trust
   - Verified live two-window behavior (`view`-only restricting download, revocation removing access after refresh, and `200` responses on `/view` with `.txt` rendering cleanly while isolating Edge PDF frame blocking to client preview rendering).
   - Checked repository state via `git status` and kept commits scoped to verified documentation rather than pushing unverified edits after the Copilot credit limit stop.
 - **Engineering lesson:** Separate verified backend behavior (`200`/`403` responses and `G1`–`G5` tests) from browser rendering quirks and UI refresh timing, and never commit unverified edits when an assistant stops mid-task.
+
+---
+
+## Issue 8: Static `mammoth` Bundling, Staggered Unlock Motion & Persistent Image Preview Decode Failures
+
+- **Affected features:** Document preview modal (`client/src/App.jsx`), authentication unlock transition and workspace styling (`client/src/styles.css`), and `G1`–`G5` security gate boundary.
+- **What the AI got wrong:**
+  1. Early frontend edits treated `server/` as strictly read-only while attempting client-side `Blob` / `URL.createObjectURL` changes for images (`PNG` / `JPG` / `JPEG` / `WEBP`) without verifying live browser decoding against actual uploaded files—leaving `"Image preview unavailable — The browser could not decode this image"` appearing on image previews while `.docx` and `.pdf` paths were still being stabilized.
+  2. When asked to make `view`-only shared files downloadable later, initial framing treated permission changes generically rather than scoping them to the **document owner's** active recipient list on an owned document while keeping `G3` server enforcement intact.
+- **Why this was a problem:** Image previews kept failing in the browser even when `.docx` rendering improved, and any shortcut that bypassed server-side `view` vs. `download` checks or touched `G1`–`G5` logic without re-testing would risk failing a hard gate.
+- **What I changed:**
+  - Kept `client/` changes aligned with server-authoritative permission state, added a skippable post-login unlock flow and reduced-motion (`prefers-reduced-motion: reduce`) support, and statically bundled `mammoth` for `.docx` previews.
+  - Re-ran `npm --prefix client run build` and `npm --prefix server run test:security` to verify `G1`–`G5` remained green while isolating the persistent image decode issue.
+- **Engineering lesson:** Never assume a `Blob` / object-URL fix works until a real image file is loaded in a live browser session, and always keep permission upgrades scoped to the document owner and enforced by the server.
+
+---
+
+## Issue 9: Cards, Active Share Feedback, Watermarks, SHA-256, Expiry, Audit Chain & Owner Alerts
+
+- **Affected features:** Document cards, Share/Revoke dialog, delete confirmation, empty states, header/footer (`client/src/App.jsx`, `client/src/styles.css`, `client/src/api/vaultApi.js`), and additive server support (`server/db/schema.sql`, `server/db/migrate.js`, `server/routes/documents.js`, `server/services/accessControl.js`, `server/services/auditLogger.js`, `server/routes/audit.js`, `server/tests/security-gates.test.js`).
+- **What the AI got wrong:**
+  1. Initial assumptions around grant expiration and audit chain verification could not rely on existing columns or hashes because the initial schema had no grant expiry field and `audit_logs` relied on a database trigger blocking `UPDATE`/`DELETE` rather than an explicit hash chain.
+  2. Upload handling initially rejected `.xlsx` files and certain PDF MIME/extension variations, and the login screen still used rotating rings rather than a document/cryptographic vault motif.
+  3. Owner activity alerts needed a clear explanation of "Mark read" so read/dismissed alert state in the browser is not confused with mutating or deleting the immutable `audit_logs` ledger.
+- **Why this was a problem:** Missing expiry enforcement on the server leaves temporary grants active past their intended window, unsupported file extensions/MIME variants block legitimate uploads, and ambiguous UI controls can confuse users or evaluators about audit immutability.
+- **What I changed:**
+  - Added server-checked grant expiration (`expires_at`) in `documents.js` and `accessControl.js` (excluding expired grants from active access/listings and preserving existing expiry on permission upgrades), plus an append-only SHA-256 audit hash chain with migration/backfill and a verification endpoint in `auditLogger.js` and `audit.js`.
+  - Added preview attribution watermarks (`CONFIDENTIAL — <email>`, explicitly noted as deterrence rather than DRM), SHA-256 fingerprint comparison against upload metadata, owner activity notifications with clear "Mark read" scope notes, deliberate delete confirmation, clearer empty states, refined header/footer, and a reduced-motion-aware login vault animation with scan motion.
+  - Expanded upload validation to support `.xlsx`, `.gif`, and common PDF MIME aliases within the 10 MiB limit, and verified with `npm --prefix client run build`, `npm --prefix server run migrate`, and `npm --prefix server run test:security`.
+- **Engineering lesson:** Extend the backend only additively when a feature truly requires server enforcement or verification, re-run migrations and `G1`–`G5` security tests after every server change, and keep UI labels explicit about what is server-enforced versus browser-local.
