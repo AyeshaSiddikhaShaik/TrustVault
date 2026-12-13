@@ -400,6 +400,17 @@ function AuthView({ onAuthenticated, serviceError }) {
       <section className="auth-panel">
         <div className="auth-topline"><span>SECURE ACCESS</span><span className="mono">TV–01 / SESSION</span></div>
         <div className="auth-form-wrap">
+          <div className="share-revoke-motif" aria-hidden="true">
+            <div className="share-revoke-step">
+              <span className="share-revoke-document"><Icon name="file" size={18} /></span>
+              <span>SHARE</span>
+            </div>
+            <span className="share-revoke-route"><i /></span>
+            <div className="share-revoke-step">
+              <span className="share-revoke-document"><Icon name="file" size={18} /><b>×</b></span>
+              <span>REVOKE</span>
+            </div>
+          </div>
           <div className="auth-icon"><Icon name="shield" size={22} /></div>
           <p className="eyebrow">IDENTITY VERIFICATION</p>
           <h2>{mode === 'login' ? 'Welcome back.' : 'Create your vault.'}</h2>
@@ -823,7 +834,10 @@ function PreviewModal({ document, viewerEmail, onClose }) {
           return;
         }
 
-        const imageType = type === 'image/jpg'
+        const detectedImageType = detectImageMime(new Uint8Array(fileBuffer));
+        const imageType = detectedImageType && detectedImageType !== 'image/svg+xml'
+          ? detectedImageType
+          : type === 'image/jpg'
           ? 'image/jpeg'
           : IMAGE_TYPES.has(type) ? type : IMAGE_MIME_BY_EXTENSION.get(extension);
         if (imageType) {
@@ -967,8 +981,9 @@ function PreviewModal({ document, viewerEmail, onClose }) {
             <pre className="text-preview">{preview.text || (docx ? 'No readable text was found in this document.' : 'This document is empty.')}</pre>}
           {!preview.loading && !preview.error && preview.imageUrl && !preview.imageError &&
             <img className="image-preview" src={preview.imageUrl} alt={`Preview of ${document.title}`}
+              decoding="async"
               onLoad={() => {
-                setPreview((current) => current.imageUrl === preview.imageUrl && current.imageError
+                setPreview((current) => current.imageUrl === preview.imageUrl
                   ? { ...current, imageError: '' }
                   : current);
               }}
