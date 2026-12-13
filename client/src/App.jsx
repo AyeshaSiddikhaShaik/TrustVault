@@ -1,15 +1,49 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import mammoth from 'mammoth';
 import { ApiError, vaultApi } from './api/vaultApi.js';
 
 const MIME_TYPES = [
   'application/pdf',
+  'application/x-pdf',
   'image/png',
   'image/jpeg',
+  'image/jpg',
   'image/webp',
+  'image/gif',
   'text/plain',
   'application/json',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 ];
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const UPLOAD_EXTENSIONS = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.txt', '.json', '.docx', '.xlsx'];
+const UPLOAD_ACCEPT = [...MIME_TYPES.filter((type) => type !== 'application/octet-stream'), ...UPLOAD_EXTENSIONS].join(',');
+const UPLOAD_MIME_FALLBACKS = new Map([
+  ['pdf', new Set(['application/octet-stream'])],
+  ['xlsx', new Set(['application/zip', 'application/x-zip-compressed', 'application/vnd.ms-excel', 'application/octet-stream'])],
+  ['png', new Set(['application/octet-stream'])],
+  ['jpg', new Set(['application/octet-stream'])],
+  ['jpeg', new Set(['application/octet-stream'])],
+  ['webp', new Set(['application/octet-stream'])],
+  ['gif', new Set(['application/octet-stream'])]
+]);
+
+const TEXT_EXTENSIONS = new Set([
+  'txt', 'md', 'csv', 'json', 'xml', 'log', 'yaml', 'yml', 'js', 'ts',
+  'jsx', 'tsx', 'css', 'html', 'py', 'c', 'sql', 'sh', 'bash', 'toml',
+  'ini', 'conf', 'env', 'properties', 'java', 'go', 'rs', 'rb', 'php',
+  'cs', 'cpp', 'h', 'hpp', 'vue', 'svelte', 'ps1'
+]);
+const IMAGE_MIME_BY_EXTENSION = new Map([
+  ['png', 'image/png'],
+  ['jpg', 'image/jpeg'],
+  ['jpeg', 'image/jpeg'],
+  ['webp', 'image/webp'],
+  ['gif', 'image/gif'],
+  ['svg', 'image/svg+xml']
+]);
+const IMAGE_TYPES = new Set([...IMAGE_MIME_BY_EXTENSION.values(), 'image/jpg']);
+const APP_VERSION = '1.0.0';
 
 const FILTERS = [
   { id: 'all', label: 'All Events' },
@@ -57,6 +91,137 @@ function formatBytes(bytes) {
   return `${(value / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function fileExtension(filename = '') {
+  const name = filename.split(/[\\/]/).pop() || '';
+  const dot = name.lastIndexOf('.');
+  return dot < 0 ? '' : name.slice(dot + 1).toLowerCase();
+}
+
+function uploadValidationMessage(file) {
+  if (!file) return '';
+  const mimeType = (file.type || '').toLowerCase();
+  const extension = fileExtension(file.name);
+  if (!MIME_TYPES.includes(mimeType) && !UPLOAD_MIME_FALLBACKS.get(extension)?.has(mimeType)) {
+    return 'Unsupported file type. Accepted: PDF, PNG, JPG/JPEG, WEBP, GIF, TXT, JSON, DOCX and XLSX.';
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return 'Files must be 10 MiB or smaller (10,485,760 bytes).';
+  }
+  return '';
+}
+
+function fileTypeInfo(document) {
+  const extension = fileExtension(document.original_filename || document.title);
+  const type = (document.mime_type || '').split(';')[0].trim().toLowerCase();
+  if (type === 'application/pdf' || extension === 'pdf') return { kind: 'pdf', label: 'PDF' };
+  if (type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    || extension === 'docx') return { kind: 'docx', label: 'DOCX' };
+  if (type.startsWith('image/') || IMAGE_MIME_BY_EXTENSION.has(extension)) {
+    const label = extension || type.split('/')[1] || 'IMG';
+    return { kind: 'image', label: label.toUpperCase() };
+  }
+  if (type.startsWith('text/') || type === 'application/json' || TEXT_EXTENSIONS.has(extension)) {
+    return { kind: 'text', label: (extension || 'TEXT').toUpperCase() };
+  }
+  return { kind: 'generic', label: extension ? extension.slice(0, 5).toUpperCase() : 'FILE' };
+}
+
+function detectImageMime(bytes) {
+  const text = new TextDecoder().decode(bytes.slice(0, 512)).replace(/^\uFEFF/, '').trimStart();
+  if (bytes.length >= 8 && [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    .every((byte, index) => bytes[index] === byte)) {
+    return 'image/png';
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (text.startsWith('GIF87a') || text.startsWith('GIF89a')) return 'image/gif';
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) return 'image/webp';
+  if (/<svg(?:\s|>)/i.test(text)) return 'image/svg+xml';
+  return '';
+}
+
+function normalizeImageBlob(arrayBuffer, responseType, extension) {
+  let bytes = new Uint8Array(arrayBuffer);
+  let detectedType = detectImageMime(bytes);
+
+  if (!detectedType) {
+    const bodyText = new TextDecoder().decode(bytes).trim();
+    const dataUrl = bodyText.match(/^data:image\/(?:png|jpe?g|webp|gif|svg\+xml);base64,([\s\S]+)$/i);
+    const base64 = (dataUrl ? dataUrl[1] : bodyText).replace(/\s/g, '');
+    if (base64.length > 0 && base64.length % 4 === 0
+      && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)) {
+      const decoded = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+      detectedType = detectImageMime(decoded);
+      if (detectedType) bytes = decoded;
+    }
+  }
+
+  const normalizedResponseType = responseType === 'image/jpg' ? 'image/jpeg' : responseType;
+  const mimeType = detectedType
+    || (IMAGE_TYPES.has(normalizedResponseType) ? normalizedResponseType : '')
+    || IMAGE_MIME_BY_EXTENSION.get(extension)
+    || 'application/octet-stream';
+  return new Blob([bytes], { type: mimeType });
+}
+
+async function fingerprintBytes(arrayBuffer, storedHash) {
+  const expected = typeof storedHash === 'string' && /^[a-f0-9]{64}$/i.test(storedHash)
+    ? storedHash.toLowerCase()
+    : '';
+  if (!globalThis.crypto?.subtle?.digest) {
+    return {
+      status: 'unavailable',
+      computed: '',
+      expected,
+      message: 'Web Crypto is unavailable in this browser context.'
+    };
+  }
+  if (!expected) {
+    return {
+      status: 'unavailable',
+      computed: '',
+      expected: '',
+      message: 'No stored upload fingerprint is available for comparison.'
+    };
+  }
+
+  try {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', arrayBuffer);
+    const computed = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    return {
+      status: computed === expected ? 'verified' : 'mismatch',
+      computed,
+      expected,
+      message: computed === expected
+        ? 'Fetched bytes match the SHA-256 recorded at upload.'
+        : 'Fetched bytes do not match the SHA-256 recorded at upload.'
+    };
+  } catch (error) {
+    return {
+      status: 'unavailable',
+      computed: '',
+      expected,
+      message: `Fingerprint could not be computed: ${error.message || 'Web Crypto failed.'}`
+    };
+  }
+}
+
+function emptyPreviewState() {
+  return {
+    loading: true,
+    error: '',
+    type: '',
+    text: '',
+    imageUrl: '',
+    imageError: '',
+    pdf: null,
+    pageNumber: 1,
+    fingerprint: { status: 'pending', computed: '', expected: '', message: 'Calculating SHA-256…' }
+  };
+}
+
 function formatDate(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return 'Unknown time';
@@ -64,6 +229,11 @@ function formatDate(value) {
     dateStyle: 'medium',
     timeStyle: 'short'
   }).format(date);
+}
+
+function localDateTimeMinimum() {
+  const localTime = new Date(Date.now() - new Date().getTimezoneOffset() * 60000);
+  return localTime.toISOString().slice(0, 16);
 }
 
 function PermissionBadge({ permission }) {
@@ -194,7 +364,38 @@ function AuthView({ onAuthenticated, serviceError }) {
           </div>
         </div>
         <div className="auth-footnote"><Icon name="lock" size={15} /> PRIVATE BY DEFAULT <span className="mono">/ ACCESS EVENTS RECORDED</span></div>
-        <div className="auth-grid-decoration" aria-hidden="true" />
+        <div className="auth-vault-stage" aria-hidden="true">
+          <div className="auth-data-stream">
+            <span>0101 · 1100 · 0010</span><span>LEDGER / 256</span><span>1010 · 0011 · 1101</span>
+            <span>ACCESS / VERIFIED</span><span>0010 · 1110 · 0101</span><span>HASH / SEALED</span>
+          </div>
+          <svg viewBox="0 0 420 420">
+            <path className="vault-guard" d="M210 34 350 82v105c0 91-50 153-140 199C120 340 70 278 70 187V82z" />
+            <path className="vault-guard-inner" d="M210 62 325 101v86c0 74-39 126-115 167-76-41-115-93-115-167v-86z" />
+            <path className="vault-link link-a" d="M93 112 158 151 210 83 263 151 327 112" />
+            <path className="vault-link link-b" d="M78 210 155 210 210 338 265 210 342 210" />
+            <path className="vault-link link-c" d="M108 306 160 266 210 338 260 266 312 306" />
+            <path className="vault-link link-d" d="M93 112 78 210 108 306M327 112 342 210 312 306" />
+            <rect className="auth-document" x="158" y="126" width="104" height="160" rx="3" />
+            <path className="auth-document-fold" d="M235 126v27h27" />
+            <path className="auth-document-line" d="M177 171h54M177 188h65M177 205h61M177 232h54M177 249h41" />
+            <path className="auth-document-scan" d="M168 180h84" />
+            <g className="auth-stage-nodes">
+              <circle className="auth-stage-node node-a" cx="93" cy="112" r="4" />
+              <circle className="auth-stage-node node-b" cx="327" cy="112" r="4" />
+              <circle className="auth-stage-node node-c" cx="78" cy="210" r="4" />
+              <circle className="auth-stage-node node-d" cx="342" cy="210" r="4" />
+              <circle className="auth-stage-node node-e" cx="108" cy="306" r="4" />
+              <circle className="auth-stage-node node-f" cx="312" cy="306" r="4" />
+            </g>
+            <circle className="auth-stage-particle particle-a" r="2.5">
+              <animateMotion dur="15s" repeatCount="indefinite" path="M93 112 158 151 210 83 263 151 327 112" />
+            </circle>
+            <circle className="auth-stage-particle particle-b" r="2">
+              <animateMotion dur="19s" repeatCount="indefinite" path="M78 210 155 210 210 338 265 210 342 210" />
+            </circle>
+          </svg>
+        </div>
       </section>
       <section className="auth-panel">
         <div className="auth-topline"><span>SECURE ACCESS</span><span className="mono">TV–01 / SESSION</span></div>
@@ -223,13 +424,65 @@ function AuthView({ onAuthenticated, serviceError }) {
               required placeholder="Enter your password"
               value={password} onChange={(event) => setPassword(event.target.value)} />
             {(error || serviceError) && <div className="inline-error" role="alert">{error || serviceError}</div>}
-            <button className="button button-primary auth-submit" disabled={busy}>
+            <button className={`button button-primary auth-submit ${busy ? 'is-verifying' : ''}`}
+              disabled={busy} aria-busy={busy}>
               {busy ? <span className="spinner" /> : <>{mode === 'login' ? 'Enter secure vault' : 'Create secure account'} <Icon name="arrow" size={17} /></>}
             </button>
           </form>
           <p className="auth-assurance"><Icon name="lock" size={13} /> Session protected · Access events are recorded</p>
         </div>
-        <div className="auth-footer"><span>TRUSTVAULT — RECRUITMENT II</span><span className="mono">EST. 2025</span></div>
+        <div className="auth-footer"><span>TRUSTVAULT · SECURE DOCUMENT CUSTODY</span><span className="mono">PRIVATE BY DEFAULT</span></div>
+      </section>
+    </main>
+  );
+}
+
+function VaultUnlock({ onComplete }) {
+  const [step, setStep] = useState(0);
+  const steps = [
+    'Authenticating session…',
+    'Validating access permissions…',
+    'Unlocking TrustVault…'
+  ];
+
+  useEffect(() => {
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reducedMotion) {
+      const timer = window.setTimeout(onComplete, 150);
+      return () => window.clearTimeout(timer);
+    }
+
+    const stepTimers = [
+      window.setTimeout(() => setStep(1), 1700),
+      window.setTimeout(() => setStep(2), 3400),
+      window.setTimeout(onComplete, 5000)
+    ];
+    return () => stepTimers.forEach((timer) => window.clearTimeout(timer));
+  }, [onComplete]);
+
+  return (
+    <main className="unlock-screen">
+      <section className="unlock-panel" aria-labelledby="unlock-title">
+        <div className="unlock-emblem" aria-hidden="true">
+          <svg className="cipher-ring cipher-ring-outer" viewBox="0 0 120 120">
+            <circle cx="60" cy="60" r="52" />
+            <path d="M60 4v9M60 107v9M4 60h9M107 60h9M20.4 20.4l6.4 6.4M93.2 93.2l6.4 6.4M99.6 20.4l-6.4 6.4M26.8 93.2l-6.4 6.4" />
+          </svg>
+          <svg className="cipher-ring cipher-ring-inner" viewBox="0 0 120 120">
+            <circle cx="60" cy="60" r="39" />
+            <path d="M60 21v8M60 91v8M21 60h8M91 60h8" />
+          </svg>
+          <span className="unlock-core"><Icon name="lock" size={23} /></span>
+        </div>
+        <p className="eyebrow">VAULT UNLOCK <span className="unlock-divider">/</span> SESSION VERIFIED</p>
+        <h1 id="unlock-title">Access secured.</h1>
+        <p key={step} className="unlock-status" role="status">{steps[step]}</p>
+        <div className="unlock-progress" role="progressbar" aria-label="Vault unlock progress"
+          aria-valuemin="0" aria-valuemax="100" aria-valuenow={step === 0 ? 18 : step === 1 ? 62 : 92}>
+          <span />
+        </div>
+        <div className="unlock-foot"><span className="mono">SESSION-BOUND · POLICY CHECKED</span>
+          <button type="button" onClick={onComplete}>Skip</button></div>
       </section>
     </main>
   );
@@ -237,10 +490,14 @@ function AuthView({ onAuthenticated, serviceError }) {
 
 function DocumentCard({ document, owned, onView, onDownload, onShare, onDelete, busy }) {
   const shares = document.activeShares || [];
+  const fileType = fileTypeInfo(document);
   return (
     <article className="document-card">
       <div className="document-main">
-        <div className="file-icon"><Icon name="file" size={19} /></div>
+        <div className={`file-icon file-icon-${fileType.kind}`} role="img" aria-label={`${fileType.label} file`}>
+          <Icon name="file" size={19} />
+          <span className="file-type-label" aria-hidden="true">{fileType.label}</span>
+        </div>
         <div className="document-info">
           <h3 title={document.original_filename}>{document.title}</h3>
           <div className="document-meta">
@@ -287,6 +544,7 @@ function DocumentCard({ document, owned, onView, onDownload, onShare, onDelete, 
 function ShareModal({ document, onClose, onChanged }) {
   const [email, setEmail] = useState('');
   const [permission, setPermission] = useState('view');
+  const [expiresAt, setExpiresAt] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -302,12 +560,47 @@ function ShareModal({ document, onClose, onChanged }) {
 
   async function share(event) {
     event.preventDefault();
+    const expirationDate = expiresAt ? new Date(expiresAt) : null;
+    if (expirationDate && (!Number.isFinite(expirationDate.getTime()) || expirationDate.getTime() <= Date.now())) {
+      setError('Choose a future expiration date and time, or leave expiration blank.');
+      return;
+    }
     setBusy(true); setError(''); setSuccess('');
     try {
-      await vaultApi.shareDocument(document.id, email.trim().toLowerCase(), permission);
+      await vaultApi.shareDocument(
+        document.id,
+        email.trim().toLowerCase(),
+        permission,
+        expirationDate ? expirationDate.toISOString() : null
+      );
       setEmail('');
-      setSuccess('Access grant created. The recipient can access this document now.');
-      await onChanged();
+      setExpiresAt('');
+      const refreshed = await onChanged();
+      if (refreshed === false) {
+        setError('The grant request succeeded, but the latest access list could not be refreshed. Use Refresh to verify its status.');
+        return;
+      }
+      setSuccess('Access grant confirmed by the refreshed workspace.');
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally { setBusy(false); }
+  }
+
+  async function upgradePermission(share) {
+    setBusy(true); setError(''); setSuccess('');
+    try {
+      await vaultApi.shareDocument(
+        document.id,
+        share.granteeEmail,
+        'download',
+        share.expiresAt || share.expires_at || null
+      );
+      const refreshed = await onChanged();
+      if (refreshed === false) {
+        setError('The permission request succeeded, but the latest access list could not be refreshed. Use Refresh to verify its status.');
+        return;
+      }
+      setSuccess(`Download access confirmed for ${share.granteeName || share.granteeEmail}.`);
     } catch (requestError) {
       setError(requestError.message);
     } finally { setBusy(false); }
@@ -318,8 +611,12 @@ function ShareModal({ document, onClose, onChanged }) {
     setBusy(true); setError(''); setSuccess('');
     try {
       const result = await vaultApi.revokeShare(document.id, userId);
+      const refreshed = await onChanged();
+      if (refreshed === false) {
+        setError('The revoke request completed, but the latest access list could not be refreshed. Use Refresh to verify its status.');
+        return;
+      }
       setSuccess(result.revokedCount ? `Access revoked for ${recipient}.` : 'No active grant remained for this recipient.');
-      await onChanged();
     } catch (requestError) {
       setError(requestError.message);
     } finally { setBusy(false); }
@@ -343,84 +640,401 @@ function ShareModal({ document, onClose, onChanged }) {
             <select id="grant-permission" value={permission} onChange={(event) => setPermission(event.target.value)}>
               <option value="view">View only</option><option value="download">View & download</option>
             </select></div>
+          <div className="grant-expiration-field">
+            <label htmlFor="grant-expiration">ACCESS EXPIRATION <span>(OPTIONAL)</span></label>
+            <input id="grant-expiration" type="datetime-local" min={localDateTimeMinimum()}
+              value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} />
+            <small>Enforced by the server; leave blank for no expiry.</small>
+          </div>
           <button className="button button-primary" disabled={busy}><Icon name="plus" size={16} /> Grant access</button>
         </form>
         <p className="permission-note"><Icon name="shield" size={14} />
           <span><strong>View</strong> allows preview only. <strong>Download</strong> allows both preview and download. Every choice is enforced by the server.</span>
         </p>
         <div className="modal-section-head"><span>ACTIVE RECIPIENTS</span><span className="count-chip">{shares.length}</span></div>
-        {shares.length ? <ul className="recipient-list">{shares.map((share) => (
-          <li key={share.id}><div className="recipient-avatar">{(share.granteeEmail || '?').slice(0, 1).toUpperCase()}</div>
-            <div className="recipient-details"><strong>{share.granteeEmail}</strong>
-              <span className="mono">GRANTED {formatDate(share.createdAt)}</span></div>
-            <PermissionBadge permission={share.permission} />
-            <button className="button button-revoke" disabled={busy}
-              onClick={() => revoke(share.granteeUserId, share.granteeEmail)}>Revoke now</button>
-          </li>
-        ))}</ul> : <div className="empty-compact"><Icon name="lock" size={17} /> No one else has access to this document.</div>}
+        {shares.length ? <ul className="recipient-list">{shares.map((share) => {
+          const recipient = share.granteeName || share.granteeEmail || 'Recipient';
+          return (
+            <li key={share.id}>
+              <div className="recipient-avatar">{recipient.slice(0, 1).toUpperCase()}</div>
+              <div className="recipient-details">
+                <strong>{recipient}</strong>
+                {share.granteeName && share.granteeEmail && <span>{share.granteeEmail}</span>}
+                <span className="grant-status"><i /> ACTIVE ACCESS</span>
+                <span className="mono">{share.createdAt ? `GRANTED ${formatDate(share.createdAt)}` : 'GRANT DATE UNAVAILABLE'}</span>
+                <span className="mono">{share.expiresAt || share.expires_at
+                  ? `EXPIRES ${formatDate(share.expiresAt || share.expires_at)}`
+                  : 'NO EXPIRATION SET'}</span>
+              </div>
+              <div className="recipient-controls">
+                <PermissionBadge permission={share.permission} />
+                {share.permission === 'view' && share.granteeEmail && <button className="button button-upgrade"
+                  disabled={busy} onClick={() => upgradePermission(share)}>Allow download</button>}
+                <button className="button button-revoke" disabled={busy}
+                  onClick={() => revoke(share.granteeUserId, recipient)}>Revoke now</button>
+              </div>
+            </li>
+          );
+        })}</ul> : <div className="empty-compact"><Icon name="lock" size={17} /> No one else has access to this document.</div>}
         <div className="modal-note"><Icon name="pulse" size={15} /> Revocation takes effect immediately on the next access check.</div>
       </section>
     </div>
   );
 }
 
-function PreviewModal({ document, onClose }) {
-  const [preview, setPreview] = useState({ loading: true, error: '', type: '', text: '', url: '' });
-  const objectUrl = useRef('');
+function DeleteConfirmModal({ document, busy, onCancel, onConfirm }) {
+  const cancelButton = useRef(null);
 
   useEffect(() => {
-    let active = true;
-    vaultApi.getDocumentPreview(document.id).then(async (response) => {
-      const type = (response.headers.get('content-type') || document.mime_type || 'application/octet-stream').split(';')[0];
-      if (type === 'text/plain' || type === 'application/json') {
-        const source = await response.text();
-        let text = source;
-        if (type === 'application/json') {
-          try { text = JSON.stringify(JSON.parse(source), null, 2); } catch { /* Display malformed JSON as plain text. */ }
-        }
-        if (active) setPreview({ loading: false, error: '', type, text, url: '' });
-        return;
-      }
-      const url = URL.createObjectURL(await response.blob());
-      objectUrl.current = url;
-      if (active) setPreview({ loading: false, error: '', type, text: '', url });
-      else URL.revokeObjectURL(url);
-    }).catch((error) => {
-      if (active) setPreview({ loading: false, error: error.message, type: '', text: '', url: '' });
-    });
-
-    const onKey = (event) => { if (event.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      active = false;
-      window.removeEventListener('keydown', onKey);
-      if (objectUrl.current) URL.revokeObjectURL(objectUrl.current);
+    cancelButton.current?.focus();
+    const onKey = (event) => {
+      if (event.key === 'Escape' && !busy) onCancel();
     };
-  }, [document.id, document.mime_type, onClose]);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, onCancel]);
 
   return (
-    <div className="modal-backdrop preview-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <section className="modal preview-modal" role="dialog" aria-modal="true" aria-labelledby="preview-title">
-        <div className="modal-head preview-head"><div><p className="eyebrow">SANDBOXED PREVIEW <span className="mono">/ #{shortId(document.id)}</span></p>
-          <h2 id="preview-title">{document.title}</h2></div>
-          <button className="icon-button" aria-label="Close preview" onClick={onClose}><Icon name="close" /></button></div>
-        <div className="preview-stage">
-          {preview.loading && <div className="preview-loading"><span className="spinner" /> Loading authenticated document stream…</div>}
-          {preview.error && <div className="preview-error" role="alert"><Icon name="shield" />{preview.error}</div>}
-          {!preview.loading && !preview.error && (preview.type.startsWith('text/') || preview.type === 'application/json')
-            ? <pre className="text-preview">{preview.text}</pre>
-            : null}
-          {!preview.loading && !preview.error && preview.url &&
-            <iframe className="document-frame" title={`Preview of ${document.title}`} src={preview.url} sandbox="" />}
+    <div className="modal-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget && !busy) onCancel();
+    }}>
+      <section className="modal delete-confirm-modal" role="alertdialog" aria-modal="true"
+        aria-labelledby="delete-confirm-title" aria-describedby="delete-confirm-description">
+        <div className="delete-confirm-mark"><Icon name="trash" size={20} /></div>
+        <p className="eyebrow">IRREVERSIBLE ACCESS CHANGE</p>
+        <h2 id="delete-confirm-title">Delete this document?</h2>
+        <p id="delete-confirm-description">
+          <strong>{document.title}</strong> will be removed from your active workspace and its active grants will be revoked.
+          This cannot be undone from TrustVault.
+        </p>
+        <div className="delete-confirm-details">
+          <span>{document.original_filename || document.title}</span>
+          <span>{(document.activeShares || []).length} active grants</span>
         </div>
-        <div className="preview-foot"><span><Icon name="lock" size={13} /> STREAMED OVER AUTHENTICATED SESSION</span>
-          <span className="mono">{document.mime_type}</span></div>
+        <div className="delete-confirm-actions">
+          <button ref={cancelButton} className="button button-subtle" disabled={busy} onClick={onCancel}>Keep document</button>
+          <button className="button button-delete-confirm" disabled={busy} onClick={onConfirm}>
+            {busy ? <><span className="spinner" /> Deleting…</> : <><Icon name="trash" size={15} /> Delete document</>}
+          </button>
+        </div>
       </section>
     </div>
   );
 }
 
-function AuditView({ auditLogs, loading, loaded }) {
+function HelpModal({ onClose }) {
+  useEffect(() => {
+    const onKey = (event) => { if (event.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) onClose();
+    }}>
+      <section className="modal help-modal" role="dialog" aria-modal="true" aria-labelledby="help-title">
+        <div className="modal-head">
+          <div><p className="eyebrow">TRUSTVAULT GUIDE</p><h2 id="help-title">Working with your vault</h2></div>
+          <button className="icon-button" aria-label="Close help" onClick={onClose}><Icon name="close" /></button>
+        </div>
+        <div className="help-content">
+          <p>Documents are private until an owner grants access. Owners can change or revoke grants from <strong>Share / Revoke</strong>.</p>
+          <p><strong>View only</strong> allows in-app preview. <strong>Download</strong> allows preview and download; the server checks permission on every request.</p>
+          <p>Owners may set an optional access expiration; the server stops listing and serving an expired grant. Permission upgrades preserve the current expiry.</p>
+          <p>Previews compare fetched bytes with the upload SHA-256 fingerprint. The confidential watermark deters casual screenshots; it is not hardware DRM.</p>
+          <p>Use <strong>Refresh</strong> to sync documents and audit events. The workspace also syncs automatically while this tab is visible.</p>
+          <p>Use <strong>Verify chain</strong> in the audit trail to validate the append-only SHA-256 ledger. Owner activity read state is saved locally and never changes audit entries.</p>
+        </div>
+        <div className="help-actions"><button className="button button-primary" onClick={onClose}>Got it</button></div>
+      </section>
+    </div>
+  );
+}
+
+function PreviewModal({ document, viewerEmail, onClose }) {
+  const [preview, setPreview] = useState(emptyPreviewState);
+  const canvasRef = useRef(null);
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl = '';
+    let loadingTask = null;
+    let pdfDocument = null;
+    setPreview(emptyPreviewState());
+
+    async function loadPreview() {
+      try {
+        const response = await vaultApi.getDocumentPreview(document.id);
+        const type = (response.headers.get('content-type') || document.mime_type || 'application/octet-stream')
+          .split(';')[0].trim().toLowerCase();
+        const extension = fileExtension(document.original_filename || document.title);
+        const fileBuffer = await response.arrayBuffer();
+        const fingerprint = await fingerprintBytes(
+          fileBuffer,
+          document.content_sha256 || document.contentSha256
+        );
+
+        if (type === 'application/pdf' || extension === 'pdf') {
+          const [pdfjsLib, pdfWorker] = await Promise.all([
+            import('pdfjs-dist'),
+            import('pdfjs-dist/build/pdf.worker.min.mjs?url')
+          ]);
+          pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker.default;
+          loadingTask = pdfjsLib.getDocument({ data: fileBuffer });
+          pdfDocument = await loadingTask.promise;
+          if (active) {
+            setPreview({
+              ...emptyPreviewState(),
+              loading: false,
+              type,
+              pdf: pdfDocument,
+              fingerprint
+            });
+          } else {
+            await pdfDocument.destroy();
+          }
+          return;
+        }
+
+        if (type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || extension === 'docx') {
+          const result = await mammoth.extractRawText({ arrayBuffer: fileBuffer });
+          if (active) {
+            setPreview({
+              ...emptyPreviewState(),
+              loading: false,
+              type,
+              text: result.value,
+              fingerprint
+            });
+          }
+          return;
+        }
+
+        if (type === 'application/msword' || extension === 'doc') {
+          if (active) {
+            setPreview({
+              ...emptyPreviewState(),
+              loading: false,
+              type,
+              fingerprint
+            });
+          }
+          return;
+        }
+
+        const imageType = type === 'image/jpg'
+          ? 'image/jpeg'
+          : IMAGE_TYPES.has(type) ? type : IMAGE_MIME_BY_EXTENSION.get(extension);
+        if (imageType) {
+          if (fileBuffer.byteLength === 0) {
+            throw new Error('The image response was empty.');
+          }
+          const previewBlob = normalizeImageBlob(fileBuffer, type, extension);
+          objectUrl = URL.createObjectURL(previewBlob);
+          if (active) {
+            setPreview({
+              ...emptyPreviewState(),
+              loading: false,
+              type: previewBlob.type,
+              imageUrl: objectUrl,
+              fingerprint
+            });
+          } else {
+            URL.revokeObjectURL(objectUrl);
+            objectUrl = '';
+          }
+          return;
+        }
+
+        if (type.startsWith('text/') || type === 'application/json' || TEXT_EXTENSIONS.has(extension)) {
+          const source = new TextDecoder().decode(fileBuffer);
+          let text = source;
+          if (type === 'application/json' || extension === 'json') {
+            try { text = JSON.stringify(JSON.parse(source), null, 2); } catch { /* Display malformed JSON as plain text. */ }
+          }
+          if (active) {
+            setPreview({
+              ...emptyPreviewState(),
+              loading: false,
+              type,
+              text,
+              fingerprint
+            });
+          }
+          return;
+        }
+
+        if (active) {
+          setPreview({
+            ...emptyPreviewState(),
+            loading: false,
+            type,
+            fingerprint
+          });
+        }
+      } catch (error) {
+        if (active) {
+          setPreview({
+            loading: false,
+            error: error.message || 'Could not load a preview for this document.',
+            type: '',
+            text: '',
+            imageUrl: '',
+            pdf: null,
+            pageNumber: 1,
+            fingerprint: { status: 'unavailable', computed: '', expected: '', message: 'The file could not be verified because its preview failed to load.' }
+          });
+        }
+      }
+    }
+
+    loadPreview();
+    const onKey = (event) => { if (event.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      active = false;
+      window.removeEventListener('keydown', onKey);
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (loadingTask) loadingTask.destroy();
+      else if (pdfDocument) pdfDocument.destroy();
+    };
+  }, [document.contentSha256, document.content_sha256, document.id, document.mime_type, document.original_filename, document.title, onClose]);
+
+  useEffect(() => {
+    if (!preview.pdf) return undefined;
+    let cancelled = false;
+    let renderTask = null;
+
+    async function renderPage() {
+      try {
+        const page = await preview.pdf.getPage(preview.pageNumber);
+        if (cancelled) return;
+        const viewport = page.getViewport({ scale: 1.35 });
+        const canvas = canvasRef.current;
+        const context = canvas?.getContext('2d');
+        if (!canvas || !context) throw new Error('Canvas rendering is unavailable in this browser.');
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        renderTask = page.render({ canvasContext: context, viewport });
+        await renderTask.promise;
+      } catch (error) {
+        if (!cancelled && error.name !== 'RenderingCancelledException') {
+          setPreview((current) => ({ ...current, error: error.message || 'Could not render this PDF page.' }));
+        }
+      }
+    }
+
+    renderPage();
+    return () => {
+      cancelled = true;
+      if (renderTask) renderTask.cancel();
+    };
+  }, [preview.pdf, preview.pageNumber]);
+
+  const extension = fileExtension(document.original_filename || document.title);
+  const docx = preview.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    || extension === 'docx';
+  const legacyWord = preview.type === 'application/msword' || extension === 'doc';
+  const textPreview = !docx && (preview.type.startsWith('text/') || preview.type === 'application/json'
+    || TEXT_EXTENSIONS.has(extension));
+  const hasPreviewContent = Boolean(preview.pdf || preview.imageUrl || docx || textPreview);
+
+  return (
+    <div className="modal-backdrop preview-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="modal preview-modal" role="dialog" aria-modal="true" aria-labelledby="preview-title">
+        <div className="modal-head preview-head"><div><p className="eyebrow">AUTHENTICATED PREVIEW <span className="mono">/ #{shortId(document.id)}</span></p>
+          <h2 id="preview-title">{document.title}</h2></div>
+          <button className="icon-button" aria-label="Close preview" onClick={onClose}><Icon name="close" /></button></div>
+        <div className="preview-stage">
+          {preview.loading && <div className="preview-loading" role="status"><span className="spinner" /> Loading authenticated document stream…</div>}
+          {preview.error && <div className="preview-error" role="alert"><Icon name="shield" />{preview.error}</div>}
+          {!preview.loading && !preview.error && preview.pdf && <div className="pdf-preview">
+            <div className="pdf-controls">
+              <button className="button button-subtle" disabled={preview.pageNumber <= 1}
+                onClick={() => setPreview((current) => ({ ...current, pageNumber: current.pageNumber - 1 }))}>
+                Previous page
+              </button>
+              <span aria-live="polite">Page {preview.pageNumber} of {preview.pdf.numPages}</span>
+              <button className="button button-subtle" disabled={preview.pageNumber >= preview.pdf.numPages}
+                onClick={() => setPreview((current) => ({ ...current, pageNumber: current.pageNumber + 1 }))}>
+                Next page
+              </button>
+            </div>
+            <canvas ref={canvasRef} className="pdf-canvas" aria-label={`PDF page ${preview.pageNumber}`} />
+          </div>}
+          {!preview.loading && !preview.error && (docx || textPreview) &&
+            <pre className="text-preview">{preview.text || (docx ? 'No readable text was found in this document.' : 'This document is empty.')}</pre>}
+          {!preview.loading && !preview.error && preview.imageUrl && !preview.imageError &&
+            <img className="image-preview" src={preview.imageUrl} alt={`Preview of ${document.title}`}
+              onLoad={() => {
+                setPreview((current) => current.imageUrl === preview.imageUrl && current.imageError
+                  ? { ...current, imageError: '' }
+                  : current);
+              }}
+              onError={() => {
+                setPreview((current) => current.imageUrl === preview.imageUrl
+                  ? { ...current, imageError: 'The browser could not decode this image.' }
+                  : current);
+              }} />}
+          {!preview.loading && !preview.error && preview.imageError && <div className="preview-fallback">
+            <h3>Image preview unavailable</h3>
+            <p>{preview.imageError}</p>
+            <DocumentDetails document={document} type={preview.type} />
+          </div>}
+          {!preview.loading && !preview.error && legacyWord && <div className="preview-fallback">
+            <h3>Legacy Word document</h3>
+            <p>Legacy .doc binary formatting has limited browser preview support. The authenticated document was retrieved, but its contents cannot be reliably rendered here.</p>
+            <DocumentDetails document={document} type={preview.type} />
+          </div>}
+          {!preview.loading && !preview.error && !preview.pdf && !preview.imageUrl && !preview.text &&
+            !preview.imageError && !legacyWord && !docx && !textPreview &&
+            <div className="preview-fallback">
+              <h3>Preview unavailable</h3>
+              <p>No browser preview renderer is available for this file format.</p>
+              <DocumentDetails document={document} type={preview.type} />
+            </div>}
+          {!preview.loading && !preview.error && docx &&
+            <p className="preview-format-note">Text extracted from DOCX. Original layout and formatting are not shown.</p>}
+          {!preview.loading && !preview.error && hasPreviewContent && <div className="preview-watermark" aria-hidden="true">
+            {Array.from({ length: 12 }, (_, index) => (
+              <span key={index}>CONFIDENTIAL — {viewerEmail || 'AUTHORIZED VIEWER'}</span>
+            ))}
+          </div>}
+        </div>
+        <div className={`preview-integrity preview-integrity-${preview.fingerprint.status}`} role="status" aria-live="polite">
+          <div className="preview-integrity-heading">
+            <strong>Document integrity</strong>
+            <span>{preview.fingerprint.status === 'verified'
+              ? 'VERIFIED'
+              : preview.fingerprint.status === 'mismatch'
+                ? 'MISMATCH'
+                : preview.fingerprint.status === 'pending'
+                  ? 'PENDING'
+                  : 'UNAVAILABLE'}</span>
+          </div>
+          <p>{preview.fingerprint.message}</p>
+          {preview.fingerprint.computed && <code>Fetched SHA-256 · {preview.fingerprint.computed}</code>}
+          {preview.fingerprint.expected
+            && <code>Stored SHA-256 · {preview.fingerprint.expected}</code>}
+        </div>
+        <div className="preview-foot"><span><Icon name="lock" size={13} /> STREAMED OVER AUTHENTICATED SESSION</span>
+          <span className="mono">{preview.type || document.mime_type || 'Unknown file type'}</span>
+          <span>WATERMARK DETERS CASUAL SCREENSHOTS · NOT DRM</span></div>
+      </section>
+    </div>
+  );
+}
+
+function DocumentDetails({ document, type }) {
+  return <dl className="preview-details">
+    <div><dt>Name</dt><dd>{document.original_filename || document.title}</dd></div>
+    <div><dt>Type</dt><dd>{type || document.mime_type || 'Unknown'}</dd></div>
+    <div><dt>Size</dt><dd>{formatBytes(document.size_bytes)}</dd></div>
+  </dl>;
+}
+
+function AuditView({ auditLogs, loading, loaded, verification, verifying, onVerify }) {
   const [filter, setFilter] = useState('all');
   const [search, setSearch] = useState('');
   const filteredLogs = useMemo(() => {
@@ -442,9 +1056,19 @@ function AuditView({ auditLogs, loading, loaded }) {
       <div className="section-heading audit-heading">
         <div><p className="eyebrow">IMMUTABLE EVENT STREAM</p><h2>Audit trail</h2>
           <p className="section-subtitle">A verifiable record of access and control events.</p></div>
-        <span className={`append-only ${loaded ? 'append-only-live' : ''}`}>
-          <Icon name="lock" size={14} /> {loaded ? 'AUDIT API VERIFIED · APPEND-ONLY POSTGRESQL' : 'POSTGRESQL APPEND-ONLY'}
-        </span>
+        <div className="audit-integrity-controls">
+          <span className={`append-only ${verification?.verified ? 'append-only-live' : ''}`}>
+            <Icon name="lock" size={14} />
+            {verifying ? 'VERIFYING CHAIN…'
+              : verification?.status === 'verified' ? `AUDIT CHAIN VERIFIED · ${verification.entryCount} EVENTS`
+                : verification?.status === 'mismatch' ? 'AUDIT INTEGRITY MISMATCH'
+                  : verification?.status === 'error' ? 'VERIFICATION UNAVAILABLE'
+                    : loaded ? 'APPEND-ONLY · NOT YET VERIFIED' : 'POSTGRESQL APPEND-ONLY'}
+          </span>
+          <button className="audit-verify-button" type="button" onClick={onVerify} disabled={verifying}>
+            {verifying ? 'Checking…' : 'Verify chain'}
+          </button>
+        </div>
       </div>
       <div className="audit-tools">
         <div className="filter-pills" role="group" aria-label="Filter audit events">
@@ -474,45 +1098,158 @@ function AuditView({ auditLogs, loading, loaded }) {
   );
 }
 
+function OwnerActivityPanel({ notifications, onMarkRead, onMarkAllRead }) {
+  if (!notifications.length) return null;
+
+  return (
+    <section className="owner-activity" aria-labelledby="owner-activity-title" aria-live="polite">
+      <div className="owner-activity-heading">
+        <div>
+          <p className="eyebrow">OWNER SECURITY ACTIVITY</p>
+          <h2 id="owner-activity-title">Recent document events <span>{notifications.length}</span></h2>
+        </div>
+        <button type="button" className="activity-mark-all" onClick={onMarkAllRead}>Mark all read</button>
+      </div>
+      <ul>
+        {notifications.slice(0, 5).map((notification) => (
+          <li key={notification.id}>
+            <span className={`activity-event activity-event-${notification.action.toLowerCase()}`}>
+              <Icon name={notification.action === 'SHARE' ? 'share' : notification.action === 'REVOKE' ? 'lock' : 'eye'} size={15} />
+            </span>
+            <div className="activity-copy">
+              <strong>{notification.action}</strong>
+              <span>{auditSummary(notification)}</span>
+              {notification.created_at && <time dateTime={notification.created_at}>{formatDate(notification.created_at)}</time>}
+            </div>
+            <button type="button" className="activity-read" onClick={() => onMarkRead(notification.id)}
+              aria-label={`Mark ${notification.action.toLowerCase()} activity as read`}>Mark read</button>
+          </li>
+        ))}
+      </ul>
+      <p className="activity-note">Read state is stored in this browser only; the append-only audit ledger is unchanged.</p>
+    </section>
+  );
+}
+
 function App() {
   const [user, setUser] = useState(null);
+  const [unlocking, setUnlocking] = useState(false);
   const [sessionLoading, setSessionLoading] = useState(true);
   const [documents, setDocuments] = useState({ owned: [], sharedWithMe: [] });
   const [auditLogs, setAuditLogs] = useState([]);
   const [auditLoaded, setAuditLoaded] = useState(false);
+  const [auditVerification, setAuditVerification] = useState(null);
+  const [verifyingAudit, setVerifyingAudit] = useState(false);
+  const [dismissedActivityIds, setDismissedActivityIds] = useState([]);
   const [loadingData, setLoadingData] = useState(false);
   const [banner, setBanner] = useState(null);
   const [activeTab, setActiveTab] = useState('documents');
   const [selectedShare, setSelectedShare] = useState(null);
   const [selectedPreview, setSelectedPreview] = useState(null);
+  const [deleteCandidate, setDeleteCandidate] = useState(null);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [uploadTitle, setUploadTitle] = useState('');
   const [uploadFile, setUploadFile] = useState(null);
   const [uploading, setUploading] = useState(false);
   const [lastFingerprint, setLastFingerprint] = useState('');
   const [busyDocument, setBusyDocument] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('auto');
   const fileInput = useRef(null);
+  const refreshGuard = useRef({ promise: null, generation: 0, hasLoaded: false });
+  const syncStatusTimer = useRef(null);
   const closeShare = useCallback(() => setSelectedShare(null), []);
   const closePreview = useCallback(() => setSelectedPreview(null), []);
+  const closeDeleteConfirm = useCallback(() => setDeleteCandidate(null), []);
+  const closeHelp = useCallback(() => setHelpOpen(false), []);
+  const completeUnlock = useCallback(() => setUnlocking(false), []);
+  const activityStorageKey = user?.id ? `trustvault:owner-activity:${user.id}` : '';
 
-  const refreshWorkspace = useCallback(async () => {
-    setLoadingData(true);
-    setAuditLoaded(false);
-    try {
-      const [documentResult, auditResult] = await Promise.all([
-        vaultApi.getDocuments(),
-        vaultApi.getAudit()
-      ]);
-      setDocuments({
-        owned: Array.isArray(documentResult.owned) ? documentResult.owned : [],
-        sharedWithMe: Array.isArray(documentResult.sharedWithMe) ? documentResult.sharedWithMe : []
-      });
-      setAuditLogs(Array.isArray(auditResult.auditLogs) ? auditResult.auditLogs : []);
-      setAuditLoaded(true);
-    } catch (error) {
-      if (error.status !== 401) setBanner({ type: 'error', message: error.message || 'Could not load vault data.' });
-    } finally {
-      setLoadingData(false);
+  const refreshWorkspace = useCallback(({ background = false, afterMutation = false } = {}) => {
+    if (refreshGuard.current.promise) {
+      const inFlight = refreshGuard.current.promise;
+      const generation = refreshGuard.current.generation;
+      return afterMutation
+        ? inFlight.then(() => generation === refreshGuard.current.generation
+          ? refreshWorkspace({ background })
+          : false)
+        : inFlight;
     }
+    if (syncStatusTimer.current) window.clearTimeout(syncStatusTimer.current);
+    setSyncStatus('syncing');
+    const generation = refreshGuard.current.generation;
+    const isInitialLoad = !refreshGuard.current.hasLoaded;
+    if (isInitialLoad) {
+      setLoadingData(true);
+      setAuditLoaded(false);
+    }
+    if (!background) setRefreshing(true);
+
+    let succeeded = false;
+    const refreshPromise = (async () => {
+      try {
+        const [documentResult, auditResult] = await Promise.all([
+          vaultApi.getDocuments(),
+          vaultApi.getAudit()
+        ]);
+        if (generation !== refreshGuard.current.generation) return false;
+        setDocuments({
+          owned: Array.isArray(documentResult.owned) ? documentResult.owned : [],
+          sharedWithMe: Array.isArray(documentResult.sharedWithMe) ? documentResult.sharedWithMe : []
+        });
+        setAuditLogs(Array.isArray(auditResult.auditLogs) ? auditResult.auditLogs : []);
+        setAuditLoaded(true);
+        refreshGuard.current.hasLoaded = true;
+        succeeded = true;
+        return true;
+      } catch (error) {
+        if (generation === refreshGuard.current.generation && !background && error.status !== 401) {
+          setBanner({ type: 'error', message: error.message || 'Could not load vault data.' });
+        }
+        return false;
+      } finally {
+        if (generation === refreshGuard.current.generation) {
+          if (isInitialLoad) setLoadingData(false);
+          if (!background) setRefreshing(false);
+          setSyncStatus(succeeded ? 'synced' : 'auto');
+          if (succeeded) {
+            syncStatusTimer.current = window.setTimeout(() => setSyncStatus('auto'), 1800);
+          }
+        }
+        if (refreshGuard.current.promise === refreshPromise) refreshGuard.current.promise = null;
+      }
+    })();
+    refreshGuard.current.promise = refreshPromise;
+    return refreshPromise;
+  }, []);
+  const refreshAfterMutation = useCallback(
+    () => refreshWorkspace({ afterMutation: true }),
+    [refreshWorkspace]
+  );
+  const ownedDocumentIds = useMemo(
+    () => new Set(documents.owned.map((document) => document.id)),
+    [documents.owned]
+  );
+  const ownerActivity = useMemo(() => auditLogs
+    .filter((entry) => ownedDocumentIds.has(entry.document_id)
+      && ['VIEW', 'DOWNLOAD', 'SHARE', 'REVOKE'].includes(entry.action)),
+  [auditLogs, ownedDocumentIds]);
+  const dismissedActivitySet = useMemo(() => new Set(dismissedActivityIds), [dismissedActivityIds]);
+  const unreadOwnerActivity = ownerActivity.filter((entry) => !dismissedActivitySet.has(String(entry.id)));
+
+  function markActivityRead(ids) {
+    const updated = [...new Set([...dismissedActivityIds, ...ids.map(String)])];
+    setDismissedActivityIds(updated);
+    if (!activityStorageKey) return;
+    try {
+      window.localStorage.setItem(activityStorageKey, JSON.stringify(updated));
+    } catch (error) {
+      setBanner({ type: 'error', message: `Activity was marked read for this session, but could not be saved: ${error.message}` });
+    }
+  }
+
+  useEffect(() => () => {
+    if (syncStatusTimer.current) window.clearTimeout(syncStatusTimer.current);
   }, []);
 
   useEffect(() => {
@@ -523,10 +1260,18 @@ function App() {
       if (active && error.status !== 401) setBanner({ type: 'error', message: error.message });
     }).finally(() => { if (active) setSessionLoading(false); });
     const expireSession = () => {
+      refreshGuard.current.generation += 1;
+      refreshGuard.current.promise = null;
+      refreshGuard.current.hasLoaded = false;
+      if (syncStatusTimer.current) window.clearTimeout(syncStatusTimer.current);
       setUser(null);
+      setUnlocking(false);
       setDocuments({ owned: [], sharedWithMe: [] });
       setAuditLogs([]);
       setAuditLoaded(false);
+      setLoadingData(false);
+      setRefreshing(false);
+      setSyncStatus('auto');
       setBanner({ type: 'error', message: 'Your session expired. Sign in again to continue.' });
     };
     window.addEventListener('trustvault:session-expired', expireSession);
@@ -540,15 +1285,69 @@ function App() {
     if (user) refreshWorkspace();
   }, [user, refreshWorkspace]);
 
+  useEffect(() => {
+    if (!activityStorageKey) {
+      setDismissedActivityIds([]);
+      return;
+    }
+    try {
+      const saved = window.localStorage.getItem(activityStorageKey);
+      const ids = saved ? JSON.parse(saved) : [];
+      setDismissedActivityIds(Array.isArray(ids) ? ids.map(String) : []);
+    } catch (error) {
+      setDismissedActivityIds([]);
+      setBanner({ type: 'error', message: `Saved activity read state could not be loaded: ${error.message}` });
+    }
+  }, [activityStorageKey]);
+
+  useEffect(() => {
+    if (!user) return undefined;
+    const refreshIfVisible = () => {
+      if (window.document.visibilityState === 'visible') refreshWorkspace({ background: true });
+    };
+    const onVisibilityChange = () => {
+      if (window.document.visibilityState === 'visible') refreshIfVisible();
+    };
+    const interval = window.setInterval(refreshIfVisible, 15000);
+    window.document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', refreshIfVisible);
+    return () => {
+      window.clearInterval(interval);
+      window.document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', refreshIfVisible);
+    };
+  }, [user, refreshWorkspace]);
+
   const showSuccess = (message) => setBanner({ type: 'success', message });
+
+  async function verifyAudit() {
+    setVerifyingAudit(true);
+    setAuditVerification({ status: 'checking' });
+    try {
+      const result = await vaultApi.verifyAudit();
+      setAuditVerification(result);
+    } catch (error) {
+      setAuditVerification({ status: 'error', message: error.message || 'Audit verification failed.' });
+    } finally {
+      setVerifyingAudit(false);
+    }
+  }
 
   async function signOut() {
     try {
       await vaultApi.logout();
+      refreshGuard.current.generation += 1;
+      refreshGuard.current.promise = null;
+      refreshGuard.current.hasLoaded = false;
+      if (syncStatusTimer.current) window.clearTimeout(syncStatusTimer.current);
       setUser(null);
+      setUnlocking(false);
       setDocuments({ owned: [], sharedWithMe: [] });
       setAuditLogs([]);
       setAuditLoaded(false);
+      setLoadingData(false);
+      setRefreshing(false);
+      setSyncStatus('auto');
       setBanner(null);
     } catch (error) {
       setBanner({ type: 'error', message: error.message || 'Unable to sign out.' });
@@ -567,12 +1366,9 @@ function App() {
       setBanner({ type: 'error', message: 'Choose a file before uploading.' });
       return;
     }
-    if (!MIME_TYPES.includes(uploadFile.type)) {
-      setBanner({ type: 'error', message: 'That file type is not supported.' });
-      return;
-    }
-    if (uploadFile.size > 10 * 1024 * 1024) {
-      setBanner({ type: 'error', message: 'Files must be 10 MB or smaller.' });
+    const fileError = uploadValidationMessage(uploadFile);
+    if (fileError) {
+      setBanner({ type: 'error', message: fileError });
       return;
     }
 
@@ -609,12 +1405,19 @@ function App() {
   }
 
   async function deleteDocument(document) {
-    if (!window.confirm(`Permanently remove active access to “${document.title}” and soft-delete this document?`)) return;
     setBusyDocument(document.id); setBanner(null);
     try {
       await vaultApi.deleteDocument(document.id);
-      await refreshWorkspace();
-      showSuccess('Document deleted. All active grants have been revoked.');
+      setDeleteCandidate(null);
+      const refreshed = await refreshAfterMutation();
+      if (refreshed) {
+        showSuccess('Document deleted. All active grants have been revoked.');
+      } else {
+        setBanner({
+          type: 'error',
+          message: 'The server deleted the document, but the workspace could not refresh. Use Refresh to load current state.'
+        });
+      }
     } catch (error) {
       setBanner({ type: 'error', message: error.message || 'Unable to delete document.' });
     } finally { setBusyDocument(''); }
@@ -625,8 +1428,14 @@ function App() {
       <span className="spinner" /><p>VERIFYING SECURE SESSION</p></main>;
   }
 
+  if (user && unlocking) return <VaultUnlock onComplete={completeUnlock} />;
+
   if (!user) return <AuthView
-    onAuthenticated={(authenticatedUser) => { setBanner(null); setUser(authenticatedUser); }}
+    onAuthenticated={(authenticatedUser) => {
+      setBanner(null);
+      setUser(authenticatedUser);
+      setUnlocking(true);
+    }}
     serviceError={banner && banner.type === 'error' ? banner.message : ''}
   />;
 
@@ -657,6 +1466,9 @@ function App() {
         </section>
 
         <Banner banner={banner} onDismiss={() => setBanner(null)} />
+        <OwnerActivityPanel notifications={unreadOwnerActivity}
+          onMarkRead={(id) => markActivityRead([id])}
+          onMarkAllRead={() => markActivityRead(unreadOwnerActivity.map((entry) => entry.id))} />
 
         <section className="workflow-guide" aria-label="TrustVault workflow">
           <div className="workflow-intro">
@@ -688,6 +1500,17 @@ function App() {
           <button className={activeTab === 'audit' ? 'active' : ''} onClick={() => setActiveTab('audit')}>
             <Icon name="pulse" size={16} /> Audit Trail <span className="tab-count">{auditLogs.length}</span>
           </button>
+          <div className="workspace-sync">
+            <span className={`sync-status sync-status-${syncStatus}`} role="status" aria-live="polite">
+              <i aria-hidden="true" />
+              {syncStatus === 'syncing' ? 'Syncing…' : syncStatus === 'synced' ? 'Synced' : 'Auto-sync · 15s'}
+            </span>
+            <button className="workspace-refresh" onClick={() => refreshWorkspace()} disabled={refreshing}
+              aria-label="Refresh documents and audit trail" aria-busy={refreshing}>
+              {refreshing ? <span className="spinner" /> : <Icon name="pulse" size={15} />}
+              {refreshing ? 'Refreshing…' : 'Refresh'}
+            </button>
+          </div>
           <span className="tabs-context mono">RECORDS ARE IMMUTABLE</span>
         </nav>
 
@@ -701,8 +1524,12 @@ function App() {
               {loadingData ? <Skeleton /> : documents.owned.length ? <div className="document-list">
                 {documents.owned.map((document) => <DocumentCard key={document.id} document={document} owned
                   onView={setSelectedPreview} onDownload={download} onShare={setSelectedShare}
-                  onDelete={deleteDocument} busy={busyDocument === document.id} />)}
-              </div> : null}
+                  onDelete={setDeleteCandidate} busy={busyDocument === document.id} />)}
+              </div> : <div className="empty-state list-empty">
+                <div className="empty-icon"><Icon name="vault" size={20} /></div>
+                <h3>{documents.sharedWithMe.length ? 'No owned documents yet' : 'Your vault is empty'}</h3>
+                <p>Upload a file to keep it private in your vault, then choose who can access it.</p>
+              </div>}
 
               <div className="shared-heading"><div><p className="eyebrow">EXTERNAL CUSTODY</p>
                 <h2>Shared with me <span className="heading-count">{documents.sharedWithMe.length.toString().padStart(2, '0')}</span></h2></div>
@@ -710,7 +1537,11 @@ function App() {
               {loadingData ? <Skeleton rows={2} /> : documents.sharedWithMe.length ? <div className="document-list">
                 {documents.sharedWithMe.map((document) => <DocumentCard key={document.share_id || document.id}
                   document={document} owned={false} onView={setSelectedPreview} onDownload={download} />)}
-              </div> : null}
+              </div> : <div className="empty-state list-empty">
+                <div className="empty-icon"><Icon name="share" size={20} /></div>
+                <h3>No shared documents yet</h3>
+                <p>Documents shared with your account will appear here with their current permission level.</p>
+              </div>}
             </div>
 
             <aside className="upload-rail">
@@ -720,7 +1551,7 @@ function App() {
               <form className="upload-form" onSubmit={upload}>
                 <label htmlFor="document-title">DOCUMENT TITLE <span>REQUIRED</span></label>
                 <input id="document-title" value={uploadTitle} onChange={(event) => setUploadTitle(event.target.value)}
-                  maxLength={400} required placeholder="e.g. Employment agreement" />
+                  maxLength={200} required placeholder="e.g. Employment agreement" />
                 {!uploadTitle.trim() && <p className="field-hint">Add a clear title before uploading.</p>}
                 <label className="file-drop" htmlFor="document-file"
                   onDragOver={(event) => event.preventDefault()}
@@ -729,14 +1560,18 @@ function App() {
                     setUploadFile(event.dataTransfer.files?.[0] || null);
                   }}>
                   <input ref={fileInput} id="document-file" type="file" aria-label="Choose a document to upload"
-                    accept={MIME_TYPES.join(',')} onChange={(event) => setUploadFile(event.target.files?.[0] || null)} />
+                    accept={UPLOAD_ACCEPT} onChange={(event) => setUploadFile(event.target.files?.[0] || null)} />
                   <span className="drop-icon"><Icon name="upload" size={20} /></span>
                   <strong>{uploadFile ? uploadFile.name : 'Select a file'}</strong>
                   <span>{uploadFile ? `${formatBytes(uploadFile.size)} · ${uploadFile.type || 'unknown type'}` : 'or drop it here to begin'}</span>
                   <span className="drop-action">BROWSE FILES <Icon name="arrow" size={13} /></span>
                 </label>
-                {!uploadFile && <p className="field-hint">Choose a supported file (10 MB maximum).</p>}
-                <button className="button button-primary upload-submit" disabled={uploading || !uploadTitle.trim() || !uploadFile}>
+                {!uploadFile && <p className="field-hint">Choose a supported file (10 MiB maximum).</p>}
+                {uploadFile && uploadValidationMessage(uploadFile) && <p className="field-hint field-hint-error">
+                  {uploadValidationMessage(uploadFile)}
+                </p>}
+                <button className="button button-primary upload-submit"
+                  disabled={uploading || !uploadTitle.trim() || !uploadFile || Boolean(uploadValidationMessage(uploadFile))}>
                   {uploading
                     ? <><span className="spinner" /> Securing file…</>
                     : !uploadTitle.trim()
@@ -746,24 +1581,37 @@ function App() {
                         : <><Icon name="plus" size={16} /> Upload private document</>}
                 </button>
               </form>
-              <div className="upload-constraints"><div><Icon name="shield" size={14} /><span>MAXIMUM SIZE</span><strong>10 MB</strong></div>
-                <div><Icon name="file" size={14} /><span>SUPPORTED TYPES</span><strong>PDF · PNG · JPEG · WEBP<br />TXT · JSON · DOCX</strong></div></div>
+              <div className="upload-constraints"><div><Icon name="shield" size={14} /><span>MAXIMUM SIZE</span><strong>10 MiB<br />10,485,760 bytes</strong></div>
+                <div><Icon name="file" size={14} /><span>SUPPORTED TYPES</span><strong>PDF · XLSX · DOCX<br />PNG · JPG/JPEG · WEBP<br />GIF · TXT · JSON</strong></div></div>
               {lastFingerprint && <div className="fingerprint-note" aria-live="polite">
                 <span className="fingerprint-bars"><i /><i /><i /><i /><i /><i /><i /><i /><i /><i /></span>
                 <span>SHA-256 FINGERPRINT<br /><b>{lastFingerprint}</b></span>
               </div>}
             </aside>
           </div>
-        ) : <AuditView auditLogs={auditLogs} loading={loadingData} loaded={auditLoaded} />}
+        ) : <AuditView auditLogs={auditLogs} loading={loadingData} loaded={auditLoaded}
+          verification={auditVerification} verifying={verifyingAudit} onVerify={verifyAudit} />}
 
-        <footer className="workspace-footer"><span>TRUSTVAULT <b>·</b> RECRUITMENT II</span>
-          <span><Icon name="lock" size={12} /> SESSION-BOUND ACCESS <b>·</b> APPEND-ONLY AUDIT</span>
-          <span className="mono">BUILD 01.04</span></footer>
+        <footer className="workspace-footer">
+          <div className="footer-identity"><strong>TRUSTVAULT</strong>
+            <span>G1–G5 ACCESS ENFORCEMENT <b>·</b> APPEND-ONLY AUDIT TRAIL <b>·</b> v{APP_VERSION}</span></div>
+          <nav className="footer-nav" aria-label="Footer navigation">
+            <button type="button" onClick={() => setActiveTab('documents')}>Workspace</button>
+            <button type="button" onClick={() => setActiveTab('audit')}>Audit trail</button>
+            <button type="button" onClick={() => setHelpOpen(true)}>Help</button>
+            <a href="#workspace">Back to top</a>
+          </nav>
+        </footer>
       </main>
 
-      {selectedShare && <ShareModal document={selectedShare} onClose={closeShare}
-        onChanged={refreshWorkspace} />}
-      {selectedPreview && <PreviewModal document={selectedPreview} onClose={closePreview} />}
+      {selectedShare && <ShareModal
+        document={documents.owned.find((document) => document.id === selectedShare.id) || selectedShare}
+        onClose={closeShare} onChanged={refreshAfterMutation} />}
+      {selectedPreview && <PreviewModal document={selectedPreview} viewerEmail={user.email} onClose={closePreview} />}
+      {deleteCandidate && <DeleteConfirmModal document={deleteCandidate}
+        busy={busyDocument === deleteCandidate.id} onCancel={closeDeleteConfirm}
+        onConfirm={() => deleteDocument(deleteCandidate)} />}
+      {helpOpen && <HelpModal onClose={closeHelp} />}
     </div>
   );
 }

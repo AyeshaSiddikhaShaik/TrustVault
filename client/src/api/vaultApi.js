@@ -78,15 +78,23 @@ export const vaultApi = {
   deleteDocument: (id) => request(`/documents/${encodeURIComponent(id)}`, {
     method: 'DELETE'
   }).then((response) => response.json()),
-  shareDocument: (id, email, permission) => request(
+  shareDocument: (id, email, permission, expiresAt = null) => request(
     `/documents/${encodeURIComponent(id)}/share`,
-    { method: 'POST', body: JSON.stringify({ email, permission }) }
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        email,
+        permission,
+        ...(expiresAt ? { expiresAt } : {})
+      })
+    }
   ).then((response) => response.json()),
   revokeShare: (id, targetUserId) => request(
     `/documents/${encodeURIComponent(id)}/revoke`,
     { method: 'POST', body: JSON.stringify({ targetUserId }) }
   ).then((response) => response.json()),
   getAudit: () => getJson('/audit'),
+  verifyAudit: () => getJson('/audit/verify'),
   getDocumentPreview: (id) => request(
     `/documents/${encodeURIComponent(id)}/view`,
     { headers: { Accept: '*/*' } }
